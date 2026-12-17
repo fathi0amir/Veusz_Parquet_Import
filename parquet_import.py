@@ -4,17 +4,24 @@ Veusz import plugin: read columnar data from Apache Parquet files.
 Install:
   1. Save this file somewhere permanent, e.g. ~/.veusz/plugins/parquet_import.py
   2. In Veusz: Edit -> Preferences -> Plugins tab -> Add, point it at this file.
-     (Or start veusz with: veusz --plugin=/path/to/parquet_import.py)
+     Restart Veusz to load it. Alternatively, start Veusz 4.2 with:
+         veusz --veusz-plugin=/path/to/parquet_import.py
   3. Requires pyarrow and pandas in the Python environment Veusz runs in.
      For a pip-managed environment: pip install pyarrow pandas
 
-The Parquet tab imports selected columns, or all columns if left blank.
+In Veusz 4.2, select the "Parquet import" tab, or choose "Parquet import"
+from the Plugins tab. Import selected columns, or all columns if left blank.
 Numeric and boolean nulls become NaN; text nulls become empty strings, which
 cannot be distinguished from original empty strings. Dates and timestamps
 become Veusz date/time datasets; timezone-aware timestamps are converted to
-UTC. Unsupported types and integers not exactly representable as float64 are
-rejected. With error pairing enabled, a numeric column's _err or _serr column
-becomes its symmetric error; two matching error columns are an error.
+UTC. If any integer in a column cannot be represented exactly as float64,
+the whole column is imported as text to preserve its values. Text datasets
+cannot be plotted as numeric data. Enable "Import large integers as numbers"
+to plot these columns instead; float64 conversion may round their values.
+Unsupported types are rejected.
+With error pairing enabled, a numeric column's _err or _serr column becomes
+its symmetric error; two matching error columns are an error. An error column
+requiring text cannot be paired; disable pairing to import it separately.
 
 Veusz plugin guide: https://github.com/veusz/veusz/wiki/ImportPlugins
 """
@@ -42,22 +49,14 @@ def _parquet_file(filename):
         raise ImportPluginException("Could not read Parquet file: %s" % exc) from exc
 
 
-def _numeric(column, name, arrow_type):
-    import pyarrow as pa
+def _numeric(column):
     try:
         import pandas as pd
     except ImportError as exc:
         raise ImportPluginException(
             "Parquet import requires pandas in Veusz's Python environment"
         ) from exc
-    values = column.to_pylist()
-    if pa.types.is_integer(arrow_type):
-        for value in values:
-            if value is not None and int(float(value)) != value:
-                raise ImportPluginException(
-                    "Column '%s' contains an integer not exactly representable as float64" % name
-                )
-    return pd.Series(values, dtype="float64").to_numpy()
+    return pd.Series(column.to_pylist(), dtype="float64").to_numpy()
 
 
 def _is_numeric(arrow_type):
@@ -117,6 +116,11 @@ class ImportPluginParquet(ImportPlugin):
                 descr="Treat columns ending _err/_serr as symmetric errors",
                 default=True
             ),
+            ImportFieldCheck(
+                "roundlargeints",
+                descr="Import large integers as numbers (may lose precision)",
+                default=False
+            ),
         ]
 
     def getPreview(self, params):
@@ -145,25 +149,39 @@ class ImportPluginParquet(ImportPlugin):
             if missing:
                 raise ImportPluginException("Unknown columns: %s" % ", ".join(missing))
             prefix = params.field_results["nameprefix"] or ""
-            pairs = {}
-            if params.field_results["aserror"]:
-                for name in colnames:
-                    if not _is_numeric(schema.field(name).type):
-                        continue
-                    errors = [name + suffix for suffix in ("_err", "_serr")
-                              if name + suffix in colnames]
-                    if len(errors) > 1:
-                        raise ImportPluginException("Column '%s' has both _err and _serr columns" % name)
-                    if errors:
-                        if not _is_numeric(schema.field(errors[0]).type):
-                            raise ImportPluginException("Error column '%s' must be numeric" % errors[0])
-                        pairs[name] = errors[0]
-                if set(pairs) & set(pairs.values()):
-                    raise ImportPluginException("A column cannot be both data and an error column")
             try:
                 table = parquet.read(columns=colnames)
             except (OSError, ValueError, pa.ArrowException) as exc:
                 raise ImportPluginException("Could not read Parquet columns: %s" % exc) from exc
+
+        text_integers = set()
+        if not params.field_results["roundlargeints"]:
+            text_integers = {
+                name for name in colnames
+                if pa.types.is_integer(schema.field(name).type)
+                and any(value is not None and int(float(value)) != value
+                        for value in table.column(name).to_pylist())
+            }
+        pairs = {}
+        if params.field_results["aserror"]:
+            for name in colnames:
+                if name in text_integers or not _is_numeric(schema.field(name).type):
+                    continue
+                errors = [name + suffix for suffix in ("_err", "_serr")
+                          if name + suffix in colnames]
+                if len(errors) > 1:
+                    raise ImportPluginException("Column '%s' has both _err and _serr columns" % name)
+                if errors:
+                    if not _is_numeric(schema.field(errors[0]).type):
+                        raise ImportPluginException("Error column '%s' must be numeric" % errors[0])
+                    if errors[0] in text_integers:
+                        raise ImportPluginException(
+                            "Column '%s' cannot be used as numeric errors without losing precision; "
+                            "disable error pairing to import it as text" % errors[0]
+                        )
+                    pairs[name] = errors[0]
+            if set(pairs) & set(pairs.values()):
+                raise ImportPluginException("A column cannot be both data and an error column")
 
         results = []
         for col in colnames:
@@ -172,12 +190,15 @@ class ImportPluginParquet(ImportPlugin):
             arrow_type = schema.field(col).type
             column = table.column(col)
             name = prefix + col
-            if _is_numeric(arrow_type):
+            if col in text_integers:
+                results.append(ImportDatasetText(
+                    name, [str(value) if value is not None else "" for value in column.to_pylist()]
+                ))
+            elif _is_numeric(arrow_type):
                 error_name = pairs.get(col)
-                serr = (_numeric(table.column(error_name), error_name, schema.field(error_name).type)
-                        if error_name else None)
+                serr = _numeric(table.column(error_name)) if error_name else None
                 results.append(
-                    ImportDataset1D(name, data=_numeric(column, col, arrow_type), serr=serr)
+                    ImportDataset1D(name, data=_numeric(column), serr=serr)
                 )
             elif pa.types.is_date(arrow_type) or pa.types.is_timestamp(arrow_type):
                 results.append(DatasetDateTime(name, _datetime_values(column, arrow_type)))
